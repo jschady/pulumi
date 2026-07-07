@@ -19,10 +19,14 @@ import (
 	"context"
 	"testing"
 
+	"github.com/blang/semver"
 	"github.com/pulumi/pulumi/pkg/v3/backend"
 	"github.com/pulumi/pulumi/pkg/v3/backend/backenderr"
 	cmdBackend "github.com/pulumi/pulumi/pkg/v3/cmd/pulumi/backend"
 	"github.com/pulumi/pulumi/pkg/v3/codegen/schema"
+	"github.com/pulumi/pulumi/pkg/v3/engine"
+	lt "github.com/pulumi/pulumi/pkg/v3/engine/lifecycletest/framework"
+	"github.com/pulumi/pulumi/pkg/v3/resource/deploy/deploytest"
 	"github.com/pulumi/pulumi/pkg/v3/resource/deploy"
 	"github.com/pulumi/pulumi/pkg/v3/resource/plugin"
 	"github.com/pulumi/pulumi/pkg/v3/secrets"
@@ -88,7 +92,7 @@ func newDoResourceCommand(
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin)
+	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin, nil)
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	return cmd, &stdout, &stderr
@@ -130,6 +134,7 @@ Available Commands:
   list        List resources
   patch       Patch a resource
   read        Read a resource
+  upsert      Create a resource or fully replace an existing one
 
 Flags:
       --dry-run                Run the operation in preview mode
@@ -178,6 +183,7 @@ Available Commands:
   delete      Delete a resource
   patch       Patch a resource
   read        Read a resource
+  upsert      Create a resource or fully replace an existing one
 
 Flags:
       --dry-run                Run the operation in preview mode
@@ -752,7 +758,7 @@ func providerFlagStackContext(
 		return provider, nil
 	}
 	var stdout, stderr bytes.Buffer
-	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin)
+	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin, nil)
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	return cmd, &stdout, &stderr
@@ -906,4 +912,201 @@ func TestDoCmdResourceProviderFlagMergesStackInputs(t *testing.T) {
 	assert.Equal(t, "us-west-2", gotInputs["region"].StringValue(), "overlay should win for explicitly-set keys")
 	assert.Equal(t, "acme", gotInputs["tenant"].StringValue(),
 		"snapshot value should pass through for keys not in overlay")
+}
+
+// TestDoCmdResourceUpsertConstructsSnippet checks the CLI-to-UpdateOperation path for
+// `pulumi do <token> upsert <name>`: the input file's raw contents become the snippet's Code,
+// the snippet is targeted (via TargetURN), and the resource token / package descriptor are
+// carried through. The real backend/engine wiring lives behind the runStatefulUpdate hook; the
+// stub here captures what the CLI passed so we can assert on it without spinning up a stack.
+func TestDoCmdResourceUpsertConstructsSnippet(t *testing.T) {
+	t.Parallel()
+
+	var got StatefulUpdateRequest
+	var called bool
+	stub := func(_ context.Context, _ *cobra.Command, req StatefulUpdateRequest) (*StatefulUpdateResult, error) {
+		called = true
+		got = req
+		return &StatefulUpdateResult{SnippetUUID: req.Snippet.UUID}, nil
+	}
+
+	mlm := &cmdBackend.MockLoginManager{}
+	mws := &pkgWorkspace.MockContext{}
+	loader := func(_ context.Context, _ *plugin.Context, _, source string) (plugin.Provider, error) {
+		assert.Equal(t, "azure", source)
+		return &testProvider{spec: doResourceSpec(false)}, nil
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin, stub)
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	pcl := `name = "example"
+size = 2
+`
+	inputFile := writeHCLFile(t, "upsert.pcl", pcl)
+	cmd.SetArgs([]string{"azure:index:myResource", "upsert", "myres", "--yes", "--input-file", inputFile})
+	require.NoError(t, cmd.Execute())
+
+	require.True(t, called, "runStatefulUpdate should have been invoked")
+	assert.Equal(t, "myres", got.Snippet.Name)
+	assert.Equal(t, "azure:index:myResource", got.Snippet.Type)
+	assert.Equal(t, pcl, got.Snippet.Code, "snippet Code should be the raw input file")
+	assert.Equal(t, "azure", got.Snippet.Descriptor.Name)
+	require.NotEmpty(t, got.Snippet.UUID, "snippet should carry a generated UUID")
+	// URN targets the same-named resource in the currently-selected project/stack; MockContext has
+	// no project loaded so we fall back to the do package's default placeholders.
+	assert.Equal(t, "myres", got.TargetURN.Name())
+	assert.Equal(t, tokens.Type("azure:index:myResource"), got.TargetURN.Type())
+	assert.False(t, got.DryRun)
+
+	assert.Contains(t, stderr.String(), "This will upsert azure:index:myResource")
+	assert.Contains(t, stdout.String(), got.Snippet.UUID)
+}
+
+// TestDoCmdResourceUpsertEndToEnd drives `pulumi do <token> upsert` through the real deployment
+// engine (via the lifecycletest framework) so we can assert that a fresh snippet ends up in the
+// snapshot and the engine creates the underlying resource. The runStatefulUpdate stub bridges the
+// CLI's constructed StatefulUpdateRequest into lt.TestOp(engine.Update).RunStep with a stub
+// provider — same pattern the engine's own PCL snippet tests use.
+func TestDoCmdResourceUpsertEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	// Schema matches doResourceSpec(false); the loader serves it back on GetSchema so PCL binding
+	// inside the engine's snippet runner resolves `azure:index:myResource` and validates propA/name.
+	const azureSchemaJSON = `{
+  "version": "0.0.1",
+  "name": "azure",
+  "resources": {
+    "azure:index:myResource": {
+      "inputProperties": {
+        "name": {"type": "string"},
+        "size": {"type": "integer"},
+        "enabled": {"type": "boolean"}
+      },
+      "requiredInputs": ["name"]
+    }
+  }
+}`
+
+	var createdInputs resource.PropertyMap
+	loaders := []*deploytest.ProviderLoader{
+		deploytest.NewProviderLoader("azure", semver.MustParse("1.0.0"), func() (plugin.Provider, error) {
+			return &deploytest.Provider{
+				GetSchemaF: func(_ context.Context, _ plugin.GetSchemaRequest) (plugin.GetSchemaResponse, error) {
+					return plugin.GetSchemaResponse{Schema: []byte(azureSchemaJSON)}, nil
+				},
+				CreateF: func(_ context.Context, req plugin.CreateRequest) (plugin.CreateResponse, error) {
+					createdInputs = req.Properties
+					return plugin.CreateResponse{
+						ID:         "res-1",
+						Properties: req.Properties,
+					}, nil
+				},
+			}, nil
+		}),
+	}
+	programF := deploytest.NewLanguageRuntimeF(func(_ plugin.RunInfo, _ *deploytest.ResourceMonitor) error {
+		return nil
+	})
+	p := &lt.TestPlan{
+		Options: lt.TestUpdateOptions{
+			SkipDisplayTests: true,
+			T:                t,
+			HostF:            deploytest.NewPluginHostF(nil, nil, programF, nil, nil, loaders...),
+		},
+	}
+
+	// Establish an empty baseline snapshot so subsequent updates have a target to build on.
+	baseSnap, err := lt.TestOp(engine.Update).RunStep(
+		p.GetProject(), p.GetTarget(t, nil), p.Options, false, p.BackendClient, nil, "0")
+	require.NoError(t, err)
+
+	var finalSnap *deploy.Snapshot
+	stub := func(_ context.Context, _ *cobra.Command, req StatefulUpdateRequest) (*StatefulUpdateResult, error) {
+		snap := baseSnap
+		snap.Snippets = []resource.Snippet{req.Snippet}
+		var err error
+		finalSnap, err = lt.TestOp(engine.Update).RunStep(
+			p.GetProject(), p.GetTarget(t, snap), p.Options, false, p.BackendClient, nil, "1")
+		if err != nil {
+			return nil, err
+		}
+		return &StatefulUpdateResult{SnippetUUID: req.Snippet.UUID}, nil
+	}
+
+	mlm := &cmdBackend.MockLoginManager{}
+	mws := &pkgWorkspace.MockContext{}
+	loader := func(_ context.Context, _ *plugin.Context, _, source string) (plugin.Provider, error) {
+		return &testProvider{spec: doResourceSpec(false)}, nil
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin, stub)
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	inputFile := writeHCLFile(t, "upsert.pcl", `name = "myres"
+size = 3
+`)
+	cmd.SetArgs([]string{"azure:index:myResource", "upsert", "myres", "--yes", "--input-file", inputFile})
+	require.NoError(t, cmd.Execute())
+
+	require.NotNil(t, finalSnap, "engine update should have run")
+	require.Len(t, finalSnap.Snippets, 1, "snippet should be persisted in the snapshot")
+	assert.Equal(t, "myres", finalSnap.Snippets[0].Name)
+	assert.Equal(t, "azure:index:myResource", finalSnap.Snippets[0].Type)
+
+	// The engine registers a default provider for the package plus the snippet's resource; the
+	// order is provider first, resource second (see TestPclSnippet in pcl_test.go).
+	require.Len(t, finalSnap.Resources, 2)
+	assert.Equal(t, tokens.Type("pulumi:providers:azure"), finalSnap.Resources[0].Type)
+	assert.Equal(t, tokens.Type("azure:index:myResource"), finalSnap.Resources[1].Type)
+	assert.Equal(t, "myres", finalSnap.Resources[1].URN.Name())
+
+	require.NotNil(t, createdInputs, "provider.Create should have been called")
+	assert.Equal(t, "myres", createdInputs["name"].StringValue())
+	assert.Equal(t, 3.0, createdInputs["size"].NumberValue())
+	_ = stderr
+}
+
+// TestDoCmdResourceUpsertHiddenInStatelessMode verifies that `upsert` is not registered as a
+// subcommand when the user opts into stateless mode. The subcommand tree shouldn't advertise
+// commands the user can't actually run.
+func TestDoCmdResourceUpsertHiddenInStatelessMode(t *testing.T) {
+	t.Parallel()
+
+	cmd, stdout, _ := newDoResourceCommand(t, &testProvider{spec: doResourceSpec(false)})
+	cmd.SetArgs([]string{"--stateless", "azure:index:myResource", "--help"})
+	require.NoError(t, cmd.Execute())
+	assert.NotContains(t, stdout.String(), "upsert")
+}
+
+// TestDoCmdResourceUpsertRejectsInputFlags guards the not-yet-supported combination of
+// --input-file with per-property --input-* overlays. Silently dropping the flags would surprise
+// users, so fail loudly until the round-trip is implemented.
+func TestDoCmdResourceUpsertRejectsInputFlags(t *testing.T) {
+	t.Parallel()
+
+	stub := func(_ context.Context, _ *cobra.Command, _ StatefulUpdateRequest) (*StatefulUpdateResult, error) {
+		require.Fail(t, "runStatefulUpdate should not be called when input flags are rejected")
+		return nil, nil
+	}
+	mlm := &cmdBackend.MockLoginManager{}
+	mws := &pkgWorkspace.MockContext{}
+	loader := func(_ context.Context, _ *plugin.Context, _, source string) (plugin.Provider, error) {
+		return &testProvider{spec: doResourceSpec(false)}, nil
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := NewDoCmd(mlm, mws, loader, testHost, panicLoadConverterPlugin, stub)
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+
+	inputFile := writeHCLFile(t, "upsert.pcl", `name = "example"`)
+	cmd.SetArgs([]string{
+		"azure:index:myResource", "upsert", "myres", "--yes",
+		"--input-file", inputFile,
+		"--size", "3",
+	})
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "does not yet support --input-* flags")
 }
